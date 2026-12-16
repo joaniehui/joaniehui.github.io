@@ -158,14 +158,68 @@
     g.querySelector("image").addEventListener("error", () => { g.remove(); if (labelArt) labelArt.style.display = ""; });
   }
 
-  // Turntable: click to play / stop
-  const toggleTT = () => {
-    const on = tt.classList.toggle("playing");
-    $("#ttNote").textContent = on ? "♪ now spinning, click to stop" : "↑ click to drop the needle";
+  /* ---------- Turntable: drop the needle to play music ---------- */
+  // Spotify link → "spotify:track:ID" (works for tracks, albums and playlists)
+  const spotifyUri = (link) => {
+    const m = String(link || "").match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(track|album|playlist|episode)\/([A-Za-z0-9]+)/);
+    return m ? `spotify:${m[1]}:${m[2]}` : (/^spotify:/.test(link || "") ? link : "");
   };
+  const note = $("#ttNote");
+  const music = spotifyUri(C.turntableSpotify);
+  let player = null;        // { start, stop } once music is set up
+  let syncing = false;      // true while we change state because Spotify told us to
+
+  if (C.turntableAudio) {
+    // Your own audio file (e.g. assets/track.mp3)
+    const audio = new Audio(C.turntableAudio);
+    audio.loop = true;
+    player = { start: () => audio.play().catch(() => {}), stop: () => audio.pause() };
+  } else if (music) {
+    // A small Spotify player appears under the turntable; the needle starts and stops it
+    const box = document.createElement("div");
+    box.className = "tt-spotify";
+    box.style.cssText = "max-width:460px;margin:14px auto 0;border-radius:12px;overflow:hidden;";
+    box.innerHTML = `<div id="ttSpotifyEmbed"></div>`;
+    note.after(box);
+    let ctrl = null, started = false;
+    window.onSpotifyIframeApiReady = (API) => {
+      API.createController($("#ttSpotifyEmbed"), { uri: music, width: "100%", height: 80 }, (c) => {
+        ctrl = c;
+        // If someone presses play/pause on the Spotify player itself, move the needle to match
+        c.addListener("playback_update", (e) => {
+          const paused = e.data && e.data.isPaused;
+          if (paused === undefined) return;
+          const spinning = tt.classList.contains("playing");
+          if (paused === spinning) { syncing = true; setTurntable(!paused); syncing = false; }
+        });
+      });
+    };
+    const api = document.createElement("script");
+    api.src = "https://open.spotify.com/embed/iframe-api/v1";
+    api.async = true;
+    document.body.appendChild(api);
+    player = {
+      start: () => { if (!ctrl) return; started ? ctrl.resume() : ctrl.play(); started = true; },
+      stop: () => { if (ctrl) ctrl.pause(); },
+    };
+  }
+
+  let needleTimer = null;
+  function setTurntable(on) {
+    tt.classList.toggle("playing", on);
+    if (player) note.textContent = on ? "♪ now playing, lift the needle to stop" : "↑ drop the needle to play a song";
+    else note.textContent = on ? "♪ now spinning, click to stop" : "↑ click to drop the needle";
+    if (!player || syncing) return;
+    clearTimeout(needleTimer);
+    if (on) needleTimer = setTimeout(player.start, 850);   // wait for the needle to land
+    else player.stop();
+  }
+  const toggleTT = () => setTurntable(!tt.classList.contains("playing"));
   tt.addEventListener("click", toggleTT);
   tt.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleTT(); } });
-  if (!reduceMotion) setTimeout(() => { if (!tt.classList.contains("playing")) toggleTT(); }, 900);
+  if (player) note.textContent = "↑ drop the needle to play a song";
+  // With no music set, the record spins on its own when the page opens
+  else if (!reduceMotion) setTimeout(() => { if (!tt.classList.contains("playing")) setTurntable(true); }, 900);
 
   /* ---------- About ---------- */
   $("#aboutText").innerHTML = (C.about || []).map((p) => `<p>${esc(p)}</p>`).join("");
@@ -211,7 +265,7 @@
     if (!list.length) { grid.innerHTML = `<p class="empty">This crate is empty for now.</p>`; return; }
     grid.innerHTML = list
       .map(({ p, idx }) => {
-        const cover = p.images && p.images.length ? normImg(p.images[0]) : null;
+        const cover = p.cover ? normImg(p.cover) : (p.images && p.images.length ? normImg(p.images[0]) : null);
         const fmt = formatOf(p, idx);
         return `<article class="record ${fmt}${instant ? " in" : ""} reveal" tabindex="0" data-idx="${idx}" aria-label="Play ${esc(p.title)}">
           <span class="play-hint">play ▸</span>
@@ -246,68 +300,95 @@
   });
 
   /* ---------- Record player (project viewer) ---------- */
+  // Each project opens as a short case study: header, then Context / Process / Results,
+  // each with its own photos. The whole viewer is built here, so index.html doesn't need to change.
   const modal = $("#projectModal");
-  let gallery = [], gIdx = 0, lastFocus = null, currentIdx = 0;
+  const body = modal.querySelector(".modal-body");
+  let lastFocus = null;
+  const list = (arr) => (Array.isArray(arr) ? arr : arr ? [arr] : []).filter(Boolean);
 
+  // A photo, or a dashed "photo goes here" box if the file isn't there yet
+  const CAMERA = `<svg viewBox="0 0 48 48" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="14" width="36" height="26" rx="4"/><path d="M17 14l3-5h8l3 5"/><circle cx="24" cy="27" r="7"/></svg>`;
+  const figure = (raw) => {
+    const g = normImg(raw);
+    return `<figure class="cs-fig">
+      <div class="cs-frame">
+        <div class="cs-ph">${CAMERA}<span>Photo coming soon</span></div>
+        <img src="${esc(g.src)}" alt="${esc(g.caption || "")}" loading="lazy"${imgStyle(g)} onerror="this.remove()">
+      </div>
+      ${g.caption ? `<figcaption>${esc(g.caption)}</figcaption>` : ""}
+    </figure>`;
+  };
+  const media = (imgs) => (list(imgs).length ? `<div class="cs-media${list(imgs).length > 1 ? " multi" : ""}">${list(imgs).map(figure).join("")}</div>` : "");
+  const caseSection = (num, title, textHtml, imgs) =>
+    textHtml || list(imgs).length
+      ? `<section class="cs-sec${list(imgs).length ? "" : " no-media"}">
+          <div class="cs-text"><p class="cs-head"><span>${num}</span>${title}</p>${textHtml || ""}</div>
+          ${media(imgs)}
+        </section>`
+      : "";
 
   function openProject(idx) {
     const p = projects[idx];
-    currentIdx = idx;
     lastFocus = document.activeElement;
-    gallery = (p.images || []).map(normImg);
-
     const fmt = formatOf(p, idx);
+    const cover = p.cover ? normImg(p.cover) : (p.images && p.images.length ? normImg(p.images[0]) : null);
     modal.classList.toggle("is-cd", fmt === "cd");
-    $("#mDisc").innerHTML = discFor(fmt);
-    $("#mArt").innerHTML = sleeveArt(idx);
-    $("#modalMeta").textContent = [`P-${pad(idx + 1)}`, p.category, p.year].filter(Boolean).join(" · ");
-    $("#modalTitle").textContent = p.title;
-    $("#modalStats").innerHTML = (p.stats || []).map((s) => `<div><strong>${esc(s.value)}</strong><span>${esc(s.label)}</span></div>`).join("");
-    $("#modalStats").style.display = p.stats && p.stats.length ? "" : "none";
-    const desc = Array.isArray(p.description) ? p.description : [p.description || p.summary];
-    $("#modalDesc").innerHTML = desc.map((d) => `<li>${esc(d)}</li>`).join("");
-    $("#modalTags").innerHTML = (p.tags || []).map((t) => `<li>${esc(t)}</li>`).join("");
-    $("#modalLinks").innerHTML = (p.links || [])
-      .map((l) => `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join("");
 
-    const multi = gallery.length > 1;
-    $("#thumbs").innerHTML = multi
-      ? gallery.map((g, i) => `<button type="button" data-i="${i}" aria-label="Photo ${i + 1}"><span class="sleeve-art">${sleeveArt(idx)}</span><img src="${esc(g.src)}" alt=""${imgStyle(g)} onerror="this.remove()"></button>`).join("")
-      : "";
-    $("#galPrev").hidden = !multi;
-    $("#galNext").hidden = !multi;
+    const credits = [["Role", p.role], ["Team", p.team], ["Timeline", p.timeline]].filter((c) => c[1]);
+    const paras = (arr, cls = "") => list(arr).map((t) => `<p class="liner-p ${cls}">${esc(t)}</p>`).join("");
+    const steps = list(p.process).length ? list(p.process) : list(p.description);
+    const results = list(p.results);
 
-    showImage(0);
+    body.innerHTML = `
+      <header class="cs-top">
+        <div class="m-stage">
+          <div class="m-disc">${discFor(fmt)}</div>
+          <div class="m-sleeve">
+            <div class="sleeve-art">${sleeveArt(idx)}</div>
+            ${cover ? `<img src="${esc(cover.src)}" alt="${esc(cover.caption || p.title)}"${imgStyle(cover)} onerror="this.remove()">` : ""}
+          </div>
+        </div>
+        <div class="liner">
+          <p class="modal-meta">${esc([`P-${pad(idx + 1)}`, p.category, p.year].filter(Boolean).join(" · "))}</p>
+          <h3 id="modalTitle">${esc(p.title)}</h3>
+          ${p.summary ? `<p class="modal-lead">${esc(p.summary)}</p>` : ""}
+          ${credits.length ? `<dl class="modal-credits">${credits.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>` : ""}
+          ${(p.stats || []).length ? `<div class="modal-stats">${p.stats.map((s) => `<div><strong>${esc(s.value)}</strong><span>${esc(s.label)}</span></div>`).join("")}</div>` : ""}
+        </div>
+      </header>
+      ${caseSection("01", "Context", paras(p.challenge || p.context), p.contextImages)}
+      ${caseSection("02", "Process", steps.length ? `<ol class="tracklist">${steps.map((d) => `<li>${esc(d)}</li>`).join("")}</ol>` : "", p.processImages)}
+      ${caseSection("03", "Results", results.length ? `<ul class="results">${results.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : "", p.resultsImages)}
+      ${list(p.learned).length ? `<section class="cs-sec no-media"><div class="cs-text"><p class="cs-head"><span>✎</span>What I learned</p>${paras(p.learned, "learned")}</div></section>` : ""}
+      <footer class="cs-foot">
+        ${(p.tags || []).length ? `<p class="mini-head">Tools</p><ul class="tags">${p.tags.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+        ${(p.links || []).length ? `<div class="modal-links">${p.links.map((l) => `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join("")}</div>` : ""}
+      </footer>`;
+    modal.scrollTop = 0;
     modal.showModal();
     document.body.style.overflow = "hidden";
   }
 
-  function showImage(i) {
-    const img = $("#galleryImg");
-    if (!gallery.length) { img.style.display = "none"; $("#galleryCaption").textContent = ""; return; }
-    gIdx = (i + gallery.length) % gallery.length;
-    const g = gallery[gIdx];
-    img.style.display = "";
-    img.style.objectFit = g.fit === "contain" ? "contain" : "";
-    img.style.objectPosition = g.position || "";
-    img.style.background = g.fit === "contain" ? "var(--surface)" : "";
-    img.onerror = () => { img.style.display = "none"; };   // no photo yet → show the line-art sleeve
-    img.src = g.src;
-    img.alt = g.caption || projects[currentIdx].title;
-    $("#galleryCaption").textContent = (gallery.length > 1 ? `${gIdx + 1}/${gallery.length} · ` : "") + (g.caption || "");
-    document.querySelectorAll("#thumbs button").forEach((b, n) => b.classList.toggle("active", n === gIdx));
-  }
-
-  modal.addEventListener("close", () => { document.body.style.overflow = ""; if (lastFocus) lastFocus.focus(); });
-  $("#modalClose").addEventListener("click", () => modal.close());
-  $("#galPrev").addEventListener("click", () => showImage(gIdx - 1));
-  $("#galNext").addEventListener("click", () => showImage(gIdx + 1));
-  $("#thumbs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) showImage(+b.dataset.i); });
-  modal.addEventListener("click", (e) => { if (e.target === modal) modal.close(); });
-  modal.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowLeft") showImage(gIdx - 1);
-    if (e.key === "ArrowRight") showImage(gIdx + 1);
+  // Click a photo to see it larger; click again (or press Esc) to close
+  const zoom = document.createElement("div");
+  zoom.className = "cs-zoom";
+  zoom.hidden = true;
+  zoom.innerHTML = `<img alt=""><p></p>`;
+  modal.appendChild(zoom);
+  body.addEventListener("click", (e) => {
+    const img = e.target.closest(".cs-frame img");
+    if (!img) return;
+    zoom.querySelector("img").src = img.src;
+    zoom.querySelector("p").textContent = img.alt;
+    zoom.hidden = false;
   });
+  zoom.addEventListener("click", () => (zoom.hidden = true));
+  modal.addEventListener("cancel", (e) => { if (!zoom.hidden) { e.preventDefault(); zoom.hidden = true; } });
+
+  modal.addEventListener("close", () => { document.body.style.overflow = ""; zoom.hidden = true; if (lastFocus) lastFocus.focus(); });
+  $("#modalClose").addEventListener("click", () => modal.close());
+  modal.addEventListener("click", (e) => { if (e.target === modal) modal.close(); });
 
   /* ---------- Skills ---------- */
   $("#skillsGrid").innerHTML = (C.skills || [])
